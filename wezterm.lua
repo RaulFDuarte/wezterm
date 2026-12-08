@@ -113,6 +113,43 @@ local function nvim_args(...)
 	end
 	return args
 end
+
+-- Ctrl+Shift+O: open the selected path in nvim in a split to the right.
+-- Accepts ~, relative paths (from the pane's cwd), quotes/backticks around it
+-- and a trailing :line or :line:col. Nothing selected opens the file picker.
+-- The split closes on its own when nvim quits.
+local function open_selection_in_nvim(window, pane)
+	local cwd_url = pane:get_current_working_dir()
+	local cwd = cwd_url and cwd_url.file_path or nil
+	local text = window:get_selection_text_for_pane(pane) or ""
+	text = text:gsub("^%s+", ""):gsub("%s+$", ""):gsub("^[\"'`]+", ""):gsub("[\"'`,;]+$", "")
+
+	local extra = {}
+	if text == "" then
+		extra = { "+lua Snacks.picker.files()" }
+	else
+		local path, line = text:match("^(.-):(%d+)[:%d]*$")
+		path = path or text
+		if path:sub(1, 1) == "~" then
+			path = wezterm.home_dir .. path:sub(2)
+		elseif cwd and path:sub(1, 1) ~= "/" then
+			path = cwd .. "/" .. path
+		end
+		if line then
+			table.insert(extra, "+" .. line)
+		end
+		table.insert(extra, path)
+	end
+
+	window:perform_action(
+		act.SplitPane({
+			direction = "Right",
+			command = { args = nvim_args(table.unpack(extra)), cwd = cwd },
+		}),
+		pane
+	)
+end
+
 local CHEATSHEET = {
 	{ "── ABAS ──", NOP },
 	{ "Nova aba                      Ctrl+Shift+T", act.SpawnTab("CurrentPaneDomain") },
@@ -159,6 +196,8 @@ local CHEATSHEET = {
 	{ "── NEOVIM ──", NOP },
 	{ "Abrir nvim em nova aba        nvim [arquivo]", act.SpawnCommandInNewTab({ args = nvim_args() }) },
 	{ "Abrir arquivo (busca)         nvim → Espaço f", act.SpawnCommandInNewTab({ args = nvim_args("+lua Snacks.picker.files()") }) },
+	{ "Abrir caminho selecionado     selecione + Ctrl+Shift+O (ao lado)", wezterm.action_callback(open_selection_in_nvim) },
+	{ "Atalhos do Vim                F1 dentro do nvim", NOP },
 	{ "Editar comando do shell       Ctrl+X Ctrl+E", NOP },
 	{ "Ver atalhos do leader         Espaço (espera o popup)", NOP },
 	{ "   modos                      i escreve · Esc volta e SALVA · v seleciona", NOP },
@@ -200,21 +239,32 @@ for i, entry in ipairs(CHEATSHEET) do
 	cheatsheet_choices[i] = { id = tostring(i), label = entry[1] }
 end
 
+local cheatsheet_selector = act.InputSelector({
+	title = "Atalhos (Enter executa, Esc fecha)",
+	choices = cheatsheet_choices,
+	fuzzy = true,
+	action = wezterm.action_callback(function(window, pane, id)
+		if id then
+			window:perform_action(CHEATSHEET[tonumber(id)][2], pane)
+		end
+	end),
+})
+
 config.keys = {
 	{ key = "q", mods = "CTRL|SHIFT", action = act.CloseCurrentPane({ confirm = true }) },
 	{ key = "e", mods = "CTRL|SHIFT", action = act.ActivateKeyTable({ name = "resize_pane", one_shot = false }) },
+	{ key = "o", mods = "CTRL|SHIFT", action = wezterm.action_callback(open_selection_in_nvim) },
 	{
 		key = "F1",
-		action = act.InputSelector({
-			title = "Atalhos (Enter executa, Esc fecha)",
-			choices = cheatsheet_choices,
-			fuzzy = true,
-			action = wezterm.action_callback(function(window, pane, id)
-				if id then
-					window:perform_action(CHEATSHEET[tonumber(id)][2], pane)
-				end
-			end),
-		}),
+		-- Inside nvim, F1 belongs to nvim (its own Vim cheat sheet).
+		action = wezterm.action_callback(function(window, pane)
+			local proc = pane:get_foreground_process_name() or ""
+			if proc:match("n?vim$") then
+				window:perform_action(act.SendKey({ key = "F1" }), pane)
+			else
+				window:perform_action(cheatsheet_selector, pane)
+			end
+		end),
 	},
 }
 
