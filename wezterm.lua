@@ -105,6 +105,14 @@ end)
 -- (section headers and key-only hints are no-ops).
 local act = wezterm.action
 local NOP = act.Nop
+-- nvim lives in Ubuntu: on Windows it has to go through wsl.exe like the shell.
+local function nvim_args(...)
+	local args = is_windows and { "wsl.exe", "--distribution", "Ubuntu-24.04", "--", "nvim" } or { "nvim" }
+	for _, a in ipairs({ ... }) do
+		table.insert(args, a)
+	end
+	return args
+end
 local CHEATSHEET = {
 	{ "── ABAS ──", NOP },
 	{ "Nova aba                      Ctrl+Shift+T", act.SpawnTab("CurrentPaneDomain") },
@@ -147,6 +155,20 @@ local CHEATSHEET = {
 	{ "Diminuir fonte                Ctrl+-", act.DecreaseFontSize },
 	{ "Resetar fonte                 Ctrl+0", act.ResetFontSize },
 	{ "Tela cheia                    Alt+Enter", act.ToggleFullScreen },
+
+	{ "── NEOVIM ──", NOP },
+	{ "Abrir nvim em nova aba        nvim [arquivo]", act.SpawnCommandInNewTab({ args = nvim_args() }) },
+	{ "Abrir arquivo (busca)         nvim → Espaço f", act.SpawnCommandInNewTab({ args = nvim_args("+lua Snacks.picker.files()") }) },
+	{ "Editar comando do shell       Ctrl+X Ctrl+E", NOP },
+	{ "Ver atalhos do leader         Espaço (espera o popup)", NOP },
+	{ "   modos                      i escreve · Esc volta e SALVA · v seleciona", NOP },
+	{ "   editar                     u desfaz · Ctrl+R refaz · dd corta linha · yy copia · p cola", NOP },
+	{ "   buscar no arquivo          /texto · n próximo · N anterior", NOP },
+	{ "   selecionar tudo            Ctrl+A", NOP },
+	{ "   sair                       :q · :q! descarta · :wq salva e sai", NOP },
+	{ "   arquivos                   Espaço f busca · Espaço e navegador (Oil) · Espaço b buffers", NOP },
+	{ "   texto no projeto           Espaço s (grep)", NOP },
+	{ "   git                        Espaço g Neogit · gd vai p/ definição", NOP },
 
 	{ "── GERAL ──", NOP },
 	{ "Paleta de comandos            Ctrl+Shift+P", act.ActivateCommandPalette },
