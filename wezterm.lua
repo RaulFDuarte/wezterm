@@ -114,41 +114,141 @@ local function nvim_args(...)
 	return args
 end
 
--- Ctrl+Shift+O: open the selected path in nvim in a split to the right.
--- Accepts ~, relative paths (from the pane's cwd), quotes/backticks around it
--- and a trailing :line or :line:col. Nothing selected opens the file picker.
--- The split closes on its own when nvim quits.
-local function open_selection_in_nvim(window, pane)
-	local cwd_url = pane:get_current_working_dir()
-	local cwd = cwd_url and cwd_url.file_path or nil
-	local text = window:get_selection_text_for_pane(pane) or ""
-	text = text:gsub("^%s+", ""):gsub("%s+$", ""):gsub("^[\"'`]+", ""):gsub("[\"'`,;]+$", "")
+-- "Abrir com..." for paths: a plain click on a path (underlined on hover, via
+-- the hyperlink rules below) or Ctrl+Shift+O on a selected one opens a menu
+-- of apps. Accepts ~, relative paths (from the pane's cwd), quotes/backticks
+-- around it and a trailing :line or :line:col. Ctrl+Shift+O with nothing
+-- selected opens the nvim file picker. nvim splits close when nvim quits.
+local PATH_SCHEME = "abrir-caminho:"
+local IMAGE_EXT = { png = true, jpg = true, jpeg = true, gif = true, webp = true, svg = true, bmp = true, avif = true, heic = true }
 
-	local extra = {}
-	if text == "" then
-		extra = { "+lua Snacks.picker.files()" }
-	else
-		local path, line = text:match("^(.-):(%d+)[:%d]*$")
-		path = path or text
-		if path:sub(1, 1) == "~" then
-			path = wezterm.home_dir .. path:sub(2)
-		elseif cwd and path:sub(1, 1) ~= "/" then
-			path = cwd .. "/" .. path
-		end
-		if line then
-			table.insert(extra, "+" .. line)
-		end
-		table.insert(extra, path)
+local function pane_cwd(pane)
+	local url = pane:get_current_working_dir()
+	return url and url.file_path or nil
+end
+
+-- Returns absolute path, line (or nil), kind ("dir", "file" or nil if missing).
+local function resolve_path(text, cwd)
+	text = text:gsub("^%s+", ""):gsub("%s+$", ""):gsub("^[\"'`]+", ""):gsub("[\"'`,;:.]+$", "")
+	local path, line = text:match("^(.-):(%d+)[:%d]*$")
+	path = path or text
+	if path:sub(1, 1) == "~" then
+		path = wezterm.home_dir .. path:sub(2)
+	elseif cwd and path:sub(1, 1) ~= "/" then
+		path = cwd .. "/" .. path
 	end
+	path = path:gsub("/%./", "/"):gsub("/+$", "")
+	if path == "" then
+		path = "/"
+	end
+	local kind
+	if pcall(wezterm.read_dir, path) then
+		kind = "dir"
+	else
+		local f = io.open(path, "r")
+		if f then
+			f:close()
+			kind = "file"
+		end
+	end
+	return path, line, kind
+end
 
+local function spawn_bg(args)
+	wezterm.background_child_process(args)
+end
+
+local function open_with_menu(window, pane, text)
+	local cwd = pane_cwd(pane)
+	local path, line, kind = resolve_path(text, cwd)
+	if not kind then
+		window:toast_notification("WezTerm", "Caminho não encontrado: " .. path, nil, 3000)
+		return
+	end
+	local dir = kind == "dir" and path or path:match("^(.*)/[^/]*$")
+	if dir == "" then
+		dir = "/"
+	end
+	local nvim_target = line and { "+" .. line, path } or { path }
+	local ext = (path:match("%.([%w]+)$") or ""):lower()
+
+	local options = {
+		{ "NeoVim ao lado", act.SplitPane({ direction = "Right", command = { args = nvim_args(table.unpack(nvim_target)), cwd = dir } }) },
+		{ "NeoVim em nova aba", act.SpawnCommandInNewTab({ args = nvim_args(table.unpack(nvim_target)), cwd = dir }) },
+	}
+	if not is_windows then
+		if kind == "dir" then
+			table.insert(options, { "Arquivos", function() spawn_bg({ "nautilus", "--new-window", path }) end })
+		else
+			table.insert(options, { "Mostrar em Arquivos", function() spawn_bg({ "nautilus", "--select", path }) end })
+			if IMAGE_EXT[ext] then
+				table.insert(options, 1, { "Visualizador de imagens", function() spawn_bg({ "loupe", path }) end })
+			else
+				table.insert(options, { "App padrão", function() spawn_bg({ "xdg-open", path }) end })
+			end
+		end
+		table.insert(options, { "VS Code", function() spawn_bg({ "code", "-g", path .. (line and (":" .. line) or "") }) end })
+	end
+	table.insert(options, { "Terminal nesta pasta (ao lado)", act.SplitPane({ direction = "Right", command = { cwd = dir } }) })
+	table.insert(options, { "Copiar caminho", function(w) w:copy_to_clipboard(path) end })
+
+	local choices = {}
+	for i, o in ipairs(options) do
+		choices[i] = { id = tostring(i), label = o[1] }
+	end
 	window:perform_action(
-		act.SplitPane({
-			direction = "Right",
-			command = { args = nvim_args(table.unpack(extra)), cwd = cwd },
+		act.InputSelector({
+			title = "Abrir com... " .. path:gsub("^" .. wezterm.home_dir:gsub("%p", "%%%0"), "~"),
+			choices = choices,
+			action = wezterm.action_callback(function(w, p, id)
+				if not id then
+					return
+				end
+				local chosen = options[tonumber(id)][2]
+				if type(chosen) == "function" then
+					chosen(w, p)
+				else
+					w:perform_action(chosen, p)
+				end
+			end),
 		}),
 		pane
 	)
 end
+
+local function open_selection(window, pane)
+	local text = window:get_selection_text_for_pane(pane) or ""
+	if text:match("^%s*$") then
+		window:perform_action(
+			act.SplitPane({ direction = "Right", command = { args = nvim_args("+lua Snacks.picker.files()"), cwd = pane_cwd(pane) } }),
+			pane
+		)
+	else
+		open_with_menu(window, pane, text)
+	end
+end
+
+wezterm.on("open-uri", function(window, pane, uri)
+	if uri:sub(1, #PATH_SCHEME) == PATH_SCHEME then
+		open_with_menu(window, pane, uri:sub(#PATH_SCHEME + 1))
+		return false
+	end
+end)
+
+-- Paths become clickable like URLs: absolute, ~/ and ./ ones, and relative ones
+-- with an extension or trailing slash (a/b.txt, src/). They must start a word,
+-- so URLs, dates and e/ou are left alone.
+config.hyperlink_rules = wezterm.default_hyperlink_rules()
+table.insert(config.hyperlink_rules, {
+	regex = [[(?:^|[\s"'`(\[=])((?:~|\.{1,2})?/[\w.@%+~-]+(?:/[\w.@%+~-]+)*/?(?::\d+)*)]],
+	format = PATH_SCHEME .. "$1",
+	highlight = 1,
+})
+table.insert(config.hyperlink_rules, {
+	regex = [[(?:^|[\s"'`(\[=])([A-Za-z_.@][\w.@%+-]*/(?:[\w.@%+~-]+/)*(?:[\w@%+~-]*\.[A-Za-z]\w*|[\w.@%+~-]+/)(?::\d+)*)]],
+	format = PATH_SCHEME .. "$1",
+	highlight = 1,
+})
 
 local CHEATSHEET = {
 	{ "── ABAS ──", NOP },
@@ -196,7 +296,7 @@ local CHEATSHEET = {
 	{ "── NEOVIM ──", NOP },
 	{ "Abrir nvim em nova aba        nvim [arquivo]", act.SpawnCommandInNewTab({ args = nvim_args() }) },
 	{ "Abrir arquivo (busca)         nvim → Espaço f", act.SpawnCommandInNewTab({ args = nvim_args("+lua Snacks.picker.files()") }) },
-	{ "Abrir caminho selecionado     selecione + Ctrl+Shift+O (ao lado)", wezterm.action_callback(open_selection_in_nvim) },
+	{ "Abrir caminho com...          clique no caminho, ou selecione + Ctrl+Shift+O", wezterm.action_callback(open_selection) },
 	{ "Atalhos do Vim                F1 dentro do nvim", NOP },
 	{ "Editar comando do shell       Ctrl+X Ctrl+E", NOP },
 	{ "Ver atalhos do leader         Espaço (espera o popup)", NOP },
@@ -253,7 +353,7 @@ local cheatsheet_selector = act.InputSelector({
 config.keys = {
 	{ key = "q", mods = "CTRL|SHIFT", action = act.CloseCurrentPane({ confirm = true }) },
 	{ key = "e", mods = "CTRL|SHIFT", action = act.ActivateKeyTable({ name = "resize_pane", one_shot = false }) },
-	{ key = "o", mods = "CTRL|SHIFT", action = wezterm.action_callback(open_selection_in_nvim) },
+	{ key = "o", mods = "CTRL|SHIFT", action = wezterm.action_callback(open_selection) },
 	{
 		key = "F1",
 		-- Inside nvim, F1 belongs to nvim (its own Vim cheat sheet).
