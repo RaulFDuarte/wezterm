@@ -401,10 +401,23 @@ local function rects_by_id(tab)
 	return rects
 end
 
+-- Two focus changes in flight at once make WezTerm bounce between both panes
+-- forever, hanging it. Let each one settle.
+local FOCUS_SETTLE_MS = 5
+local function focus_pane(pane)
+	local active = pane:tab():active_pane()
+	if active and active:pane_id() == pane:pane_id() then
+		return
+	end
+	wezterm.sleep_ms(FOCUS_SETTLE_MS)
+	pane:activate()
+	wezterm.sleep_ms(FOCUS_SETTLE_MS)
+end
+
 local function adjust_pane(id, horizontal, delta)
 	local direction = horizontal and (delta > 0 and "Right" or "Left") or (delta > 0 and "Down" or "Up")
 	-- The CLI resizes around the active pane.
-	wezterm.mux.get_pane(id):activate()
+	focus_pane(wezterm.mux.get_pane(id))
 	wezterm.run_child_process({
 		WEZTERM_CLI, "cli", "adjust-pane-size",
 		"--pane-id", tostring(id), "--amount", tostring(math.abs(delta)), direction,
@@ -420,89 +433,166 @@ local function union(a, b)
 	}
 end
 
--- Whether dragging dividers alone can turn every `now` into its `want`: the
--- same straight cuts must split the items in both layouts, all the way down.
-local function reachable(items)
-	if #items == 1 then
-		return true
+-- Sizes the panes go through during a run of moves, for repaint_cropped.
+local size_log = {}
+local function log_sizes(tab)
+	for id, now in pairs(rects_by_id(tab)) do
+		size_log[id] = size_log[id] or {}
+		table.insert(size_log[id], { w = now.right - now.left, h = now.bottom - now.top })
 	end
-	for _, axis in ipairs({ { "left", "right" }, { "top", "bottom" } }) do
-		local first, last = axis[1], axis[2]
-		for _, pivot in ipairs(items) do
-			local a, b = {}, {}
-			local a_now, a_want, b_now, b_want = 0, 0, math.huge, math.huge
-			for _, item in ipairs(items) do
-				if item.now[last] <= pivot.now[last] then
-					table.insert(a, item)
-					a_now, a_want = math.max(a_now, item.now[last]), math.max(a_want, item.want[last])
-				else
-					table.insert(b, item)
-					b_now, b_want = math.min(b_now, item.now[first]), math.min(b_want, item.want[first])
-				end
+end
+
+-- WezTerm lets a divider squeeze a nested pane to nothing. No divider may be
+-- moved without checking this first.
+local MIN_PANE_CELLS = 2
+local EDGES = { "left", "right", "top", "bottom" }
+
+local function span(r, horizontal)
+	return horizontal and r.right - r.left or r.bottom - r.top
+end
+
+-- How every edge moves per cell when `id` is resized right/down, learnt by
+-- nudging one cell and back. Nil when nothing moves or a pane is too small.
+local function probe_effect(tab, id, horizontal)
+	local before = rects_by_id(tab)
+	for _, r in pairs(before) do
+		if span(r, horizontal) < MIN_PANE_CELLS then
+			return nil
+		end
+	end
+	adjust_pane(id, horizontal, 1)
+	log_sizes(tab)
+	local after = rects_by_id(tab)
+	local effect, any = {}, false
+	for pane_id, was in pairs(before) do
+		effect[pane_id] = {}
+		for _, edge in ipairs(EDGES) do
+			effect[pane_id][edge] = after[pane_id][edge] - was[edge]
+			any = any or effect[pane_id][edge] ~= 0
+		end
+	end
+	if not any then
+		return nil
+	end
+	adjust_pane(id, horizontal, -1)
+	log_sizes(tab)
+	return effect
+end
+
+-- The longest step up to `cells` (signed) that leaves every pane some room.
+local function safe_step(rects, effect, horizontal, cells)
+	local limit = math.abs(cells)
+	local sign = cells < 0 and -1 or 1
+	for id, r in pairs(rects) do
+		if span(effect[id], horizontal) * sign < 0 then
+			limit = math.min(limit, math.max(0, span(r, horizontal) - MIN_PANE_CELLS))
+		end
+	end
+	return sign * limit
+end
+
+-- Solves sum(cells[i] * effects[i]) = wanted by elimination; nil if it cannot.
+local function solve(effects, wanted)
+	local n, rows = #effects, {}
+	for id, edges in pairs(wanted) do
+		for edge, delta in pairs(edges) do
+			local row = { [n + 1] = delta }
+			for i = 1, n do
+				row[i] = effects[i].effect[id][edge]
 			end
-			if #b > 0 and a_now < b_now and a_want < b_want and reachable(a) and reachable(b) then
-				return true
+			table.insert(rows, row)
+		end
+	end
+	local at, lead = 1, {}
+	for col = 1, n do
+		for r = at, #rows do
+			if math.abs(rows[r][col]) > 1e-6 then
+				rows[at], rows[r] = rows[r], rows[at]
+				for other = 1, #rows do
+					if other ~= at then
+						local factor = rows[other][col] / rows[at][col]
+						for c = col, n + 1 do
+							rows[other][c] = rows[other][c] - factor * rows[at][c]
+						end
+					end
+				end
+				lead[col] = at
+				at = at + 1
+				break
 			end
 		end
 	end
-	return false
+	for r = at, #rows do
+		if math.abs(rows[r][n + 1]) > 1e-6 then
+			return nil
+		end
+	end
+	local cells = {}
+	for col = 1, n do
+		cells[col] = lead[col] and math.floor(rows[lead[col]][n + 1] / rows[lead[col]][col] + 0.5) or 0
+	end
+	return cells
 end
 
 -- WezTerm hands the room of a moved pane to whichever pane is next to it in its
 -- split tree. Put the dividers back so every pane matches `targets` (pane id ->
--- edges; missing edges are free), with the `pair` of panes just moved filling
--- `both`. Layouts dividers cannot reach (a swap across a 2x2 grid) stay as is.
-local MAX_ROUNDS = 4
-local function fit_layout(tab, targets, pair, both)
-	local rects = rects_by_id(tab)
-	local items = { { now = union(rects[pair[1]], rects[pair[2]]), want = both } }
-	-- The pair goes first: the divider around it is the one that moved.
-	local order = { pair[1], pair[2] }
-	for _, info in ipairs(tab:panes_with_info()) do
-		local id = info.pane:pane_id()
-		if id ~= pair[1] and id ~= pair[2] then
-			table.insert(items, { now = rects[id], want = targets[id] })
-			table.insert(order, id)
+-- edges; missing edges are free). Layouts that dividers cannot reach (a swap
+-- across a 2x2 grid) stay as they are.
+local function fit_layout(tab, targets)
+	for axis = 1, 2 do
+		local horizontal = axis == 1
+		local first, last = "left", "right"
+		if not horizontal then
+			first, last = "top", "bottom"
 		end
-	end
-	if not reachable(items) then
-		return
-	end
-
-	local function distance()
-		local total, wrong = 0, {}
-		local now = rects_by_id(tab)
-		for _, id in ipairs(order) do
-			for _, edge in ipairs({ "right", "left", "bottom", "top" }) do
-				local delta = (targets[id][edge] or now[id][edge]) - now[id][edge]
-				if delta ~= 0 then
-					total = total + math.abs(delta)
-					table.insert(wrong, { id = id, delta = delta, horizontal = edge == "left" or edge == "right" })
+		local rects = rects_by_id(tab)
+		local wanted, off = {}, false
+		for id, now in pairs(rects) do
+			wanted[id] = {}
+			for _, edge in ipairs({ first, last }) do
+				if targets[id][edge] then
+					wanted[id][edge] = targets[id][edge] - now[edge]
+					off = off or wanted[id][edge] ~= 0
 				end
 			end
 		end
-		return total, wrong
-	end
-	-- A pane only reaches some dividers and nothing tells which, so try each
-	-- nudge and keep the one that lands closest.
-	for _ = 1, MAX_ROUNDS do
-		local total, wrong = distance()
-		local best, best_total = nil, total
-		for _, w in ipairs(wrong) do
-			adjust_pane(w.id, w.horizontal, w.delta)
-			local new_total = distance()
-			if new_total == 0 then
-				return
+		if off then
+			local effects, seen, cells = {}, {}, nil
+			for _, info in ipairs(tab:panes_with_info()) do
+				local id = info.pane:pane_id()
+				local effect = probe_effect(tab, id, horizontal)
+				if effect then
+					local key = {}
+					for _, other in ipairs(tab:panes_with_info()) do
+						local e = effect[other.pane:pane_id()]
+						table.insert(key, e[first] .. "," .. e[last])
+					end
+					key = table.concat(key, " ")
+					if not seen[key] then
+						seen[key] = true
+						table.insert(effects, { id = id, effect = effect })
+						cells = solve(effects, wanted)
+						if cells then
+							break
+						end
+					end
+				end
 			end
-			if new_total < best_total then
-				best, best_total = w, new_total
+			-- A divider may have to wait for another to make room.
+			local progress = cells ~= nil
+			while progress do
+				progress = false
+				for i, e in ipairs(effects) do
+					local step = safe_step(rects_by_id(tab), e.effect, horizontal, cells[i])
+					if step ~= 0 then
+						adjust_pane(e.id, horizontal, step)
+						log_sizes(tab)
+						cells[i] = cells[i] - step
+						progress = true
+					end
+				end
 			end
-			adjust_pane(w.id, w.horizontal, -w.delta)
 		end
-		if not best then
-			return
-		end
-		adjust_pane(best.id, best.horizontal, best.delta)
 	end
 end
 
@@ -510,13 +600,70 @@ end
 local function arrange(window, tab, pane, other, side)
 	-- WezTerm looks the target up by its index from before the move, so the
 	-- moved pane must come after the target.
+	local moved = false
 	for _, info in ipairs(tab:panes_with_info()) do
 		local id = info.pane:pane_id()
 		if id == other:pane_id() then
-			return move_pane_beside(window, pane, other, side)
+			moved = move_pane_beside(window, pane, other, side)
+			break
 		elseif id == pane:pane_id() then
-			return move_pane_beside(window, other, pane, OPPOSITE[side])
+			moved = move_pane_beside(window, other, pane, OPPOSITE[side])
+			break
 		end
+	end
+	log_sizes(tab)
+	return moved
+end
+
+-- A pane squeezed and then restored had its screen cropped, but its program may
+-- only see the size it already had and not repaint. Give those panes a size one
+-- cell off, and pause at every step so each one is noticed. `sizes` is every size each pane went
+-- through, in order.
+local REPAINT_MS = 80
+local function repaint_cropped(tab, sizes)
+	local function size_of(id)
+		local now = rects_by_id(tab)[id]
+		return now.right - now.left, now.bottom - now.top
+	end
+	local cropped = {}
+	for id in pairs(rects_by_id(tab)) do
+		local w, h = size_of(id)
+		local fitted, hit = false, false
+		for _, was in ipairs(sizes[id] or {}) do
+			hit = hit or (fitted and (was.w < w or was.h < h))
+			fitted = fitted or (was.w == w and was.h == h)
+		end
+		if hit then
+			table.insert(cropped, { id = id, w = w, h = h })
+		end
+	end
+
+	local undo = {}
+	local function shake(pane)
+		for _, horizontal in ipairs({ true, false }) do
+			for _, delta in ipairs({ 1, -1 }) do
+				local w, h = size_of(pane.id)
+				if w ~= pane.w or h ~= pane.h then
+					return
+				end
+				local roomy = true
+				for _, other in pairs(rects_by_id(tab)) do
+					roomy = roomy and span(other, horizontal) > MIN_PANE_CELLS
+				end
+				if roomy then
+					adjust_pane(pane.id, horizontal, delta)
+					wezterm.sleep_ms(REPAINT_MS)
+					table.insert(undo, { pane.id, horizontal, -delta })
+				end
+			end
+		end
+	end
+	for _, pane in ipairs(cropped) do
+		shake(pane)
+	end
+	for i = #undo, 1, -1 do
+		adjust_pane(table.unpack(undo[i]))
+		wezterm.sleep_ms(REPAINT_MS)
 	end
 end
 
@@ -536,7 +683,7 @@ local function place_pane_now(window, pane, side)
 	end
 	if not pivot.exact then
 		arrange(window, tab, pane, pivot.pane, side)
-		pane:activate()
+		focus_pane(pane)
 		return
 	end
 
@@ -552,17 +699,27 @@ local function place_pane_now(window, pane, side)
 		targets[pair[1]], targets[pair[2]] = edges, edges
 	end
 
-	-- Swapping along the same axis goes through the other one: the divider
-	-- around the pair is only reachable while the pair is split across it.
+	local moved = arrange(window, tab, pane, pivot.pane, side)
+	-- Swapping along the same axis is enough when the two were split from each
+	-- other. If the rest of the tab changed they were not, and the divider around
+	-- the pair is only reachable while the pair is split across the other axis.
 	local room = was_row and me.height or me.width
-	if was_row == to_row and room >= MIN_SPLIT_CELLS then
-		if not arrange(window, tab, pane, pivot.pane, to_row and "bottom" or "right") then
-			return
+	if moved and was_row == to_row and room >= MIN_SPLIT_CELLS then
+		local intact = true
+		for id, now in pairs(rects_by_id(tab)) do
+			if id ~= pair[1] and id ~= pair[2] then
+				for edge, want in pairs(targets[id]) do
+					intact = intact and now[edge] == want
+				end
+			end
 		end
-		set_pair(not to_row)
-		fit_layout(tab, targets, pair, both)
+		if not intact and arrange(window, tab, pane, pivot.pane, to_row and "bottom" or "right") then
+			set_pair(not to_row)
+			fit_layout(tab, targets)
+			moved = arrange(window, tab, pane, pivot.pane, side)
+		end
 	end
-	if arrange(window, tab, pane, pivot.pane, side) then
+	if moved then
 		set_pair(to_row)
 		if was_row == to_row then
 			-- A swap keeps each pane's own size.
@@ -571,17 +728,19 @@ local function place_pane_now(window, pane, side)
 				first, last = "top", "bottom"
 			end
 			local size = mine[last] - mine[first]
-			local edges = {}
+			local edges, rest = {}, {}
 			for k, v in pairs(targets[pair[1]]) do
-				edges[k] = v
+				edges[k], rest[k] = v, v
 			end
 			edges[first] = side == first and both[first] or both[last] - size
 			edges[last] = edges[first] + size
-			targets[pair[1]] = edges
+			rest[first] = side == first and edges[last] + 1 or both[first]
+			rest[last] = side == first and both[last] or edges[first] - 1
+			targets[pair[1]], targets[pair[2]] = edges, rest
 		end
-		fit_layout(tab, targets, pair, both)
+		fit_layout(tab, targets)
 	end
-	pane:activate()
+	focus_pane(pane)
 end
 
 -- Moves run child processes, so keys pressed meanwhile wait for their turn.
@@ -594,9 +753,19 @@ local function place_pane(side)
 			return
 		end
 		moving = true
+		size_log = {}
 		while #pending_moves > 0 do
 			local move = table.remove(pending_moves, 1)
-			local ok, err = pcall(place_pane_now, move.window, move.pane, move.side)
+			local ok, err = pcall(function()
+				local tab = move.pane:tab()
+				log_sizes(tab)
+				place_pane_now(move.window, move.pane, move.side)
+				if #pending_moves == 0 then
+					repaint_cropped(tab, size_log)
+					size_log = {}
+					focus_pane(move.pane)
+				end
+			end)
 			if not ok then
 				wezterm.log_error("mover painel: " .. tostring(err))
 			end
@@ -617,38 +786,65 @@ local RESIZE_BAND_PX = 6
 local TAB_BAR_PX = 30
 local RESIZE_STEP = 3
 
--- Nothing in the API says which divider a pane resizes, so nudge by one cell
--- and look. Returns the pane ids on each side of it, or nil if none moves.
+-- Nothing in the API says which divider a pane resizes, so probe it. Returns
+-- the pane ids on each side of it and those that shrink either way, or nil.
 local function probe_divider(tab, pane, horizontal)
 	local first, last = "left", "right"
 	if not horizontal then
 		first, last = "top", "bottom"
 	end
-	local before = rects_by_id(tab)
-	for _, delta in ipairs({ 1, -1 }) do
-		adjust_pane(pane:pane_id(), horizontal, delta)
-		local after = rects_by_id(tab)
-		-- Dividers nested on the far side shift along; the real one is the first.
-		local line = math.huge
-		for id, was in pairs(before) do
-			if after[id][last] ~= was[last] then
-				line = math.min(line, was[last])
-			end
-		end
-		if line < math.huge then
-			adjust_pane(pane:pane_id(), horizontal, -delta)
-			local divider = { horizontal = horizontal, before = {}, after = {} }
-			for id, was in pairs(before) do
-				if was[last] == line and after[id][last] ~= was[last] then
-					table.insert(divider.before, id)
-				elseif was[first] == line + 1 and after[id][first] ~= was[first] then
-					table.insert(divider.after, id)
-				end
-			end
-			return divider
+	local effect = probe_effect(tab, pane:pane_id(), horizontal)
+	if not effect then
+		return nil
+	end
+	local rects = rects_by_id(tab)
+	-- Dividers nested on the far side shift along; the real one is the first.
+	local line = math.huge
+	for id, r in pairs(rects) do
+		if effect[id][last] ~= 0 then
+			line = math.min(line, r[last])
 		end
 	end
-	return nil
+	local divider = { horizontal = horizontal, before = {}, after = {}, shrink_forward = {}, shrink_back = {} }
+	for id, r in pairs(rects) do
+		if r[last] == line and effect[id][last] ~= 0 then
+			table.insert(divider.before, id)
+		elseif r[first] == line + 1 and effect[id][first] ~= 0 then
+			table.insert(divider.after, id)
+		end
+		local growth = span(effect[id], horizontal)
+		if growth ~= 0 then
+			table.insert(growth < 0 and divider.shrink_forward or divider.shrink_back, id)
+		end
+	end
+	return divider
+end
+
+-- Config reloads start a fresh Lua state, so the mode lives in GLOBAL. Each
+-- redraw reloads the config, which would drop an active key table and leak keys
+-- to the shell: the mode's keys are part of config.keys instead (see below).
+local function resize_state(window)
+	local state = wezterm.GLOBAL.resize
+	return state and state.window == window:window_id() and state or nil
+end
+
+-- `cells` cut down so that no pane vanishes.
+local function safe_cells(window, pane, direction, cells)
+	local horizontal = direction == "Left" or direction == "Right"
+	local forward = direction == "Right" or direction == "Down"
+	local rects = rects_by_id(pane:tab())
+	for _, divider in ipairs(resize_state(window).dividers) do
+		if divider.horizontal == horizontal then
+			for _, id in ipairs(forward and divider.shrink_forward or divider.shrink_back) do
+				if not rects[id] then
+					return 0
+				end
+				cells = math.min(cells, math.max(0, span(rects[id], horizontal) - MIN_PANE_CELLS))
+			end
+			return cells
+		end
+	end
+	return 0
 end
 
 local function band_layer(window, tab, divider)
@@ -689,14 +885,6 @@ local function band_layer(window, tab, divider)
 		layer.vertical_offset = math.floor(y0 + (a.bottom + 0.5) * cell_h - RESIZE_BAND_PX / 2)
 	end
 	return layer
-end
-
--- Config reloads start a fresh Lua state, so the mode lives in GLOBAL. Each
--- redraw reloads the config, which would drop an active key table and leak keys
--- to the shell: the mode's keys are part of config.keys instead (see below).
-local function resize_state(window)
-	local state = wezterm.GLOBAL.resize
-	return state and state.window == window:window_id() and state or nil
 end
 
 local function draw_bands(window, pane)
@@ -744,7 +932,10 @@ local function resize_step(window, pane)
 	-- The pane may have closed meanwhile; never leave `stepping` stuck.
 	local ok, err = pcall(function()
 		for direction, cells in pairs(steps) do
-			window:perform_action(act.AdjustPaneSize({ direction, cells }), pane)
+			local allowed = safe_cells(window, pane, direction, cells)
+			if allowed > 0 then
+				window:perform_action(act.AdjustPaneSize({ direction, allowed }), pane)
+			end
 		end
 		draw_bands(window, pane)
 	end)
