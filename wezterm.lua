@@ -261,6 +261,141 @@ local rename_tab = act.PromptInputLine({
 	end),
 })
 
+-- Lua cannot move an existing pane into a split, only the CLI can. WezTerm
+-- detaches the pane before splitting and drops it if the split then fails, so
+-- refuse targets with no room.
+local MIN_SPLIT_CELLS = 5
+local function move_pane_beside(window, pane, target, side)
+	local dims = target:get_dimensions()
+	local room = (side == "left" or side == "right") and dims.cols or dims.viewport_rows
+	if room < MIN_SPLIT_CELLS then
+		window:toast_notification("WezTerm", "Painel pequeno demais para dividir", nil, 4000)
+		return
+	end
+	local args = {
+		wezterm.executable_dir .. (is_windows and "\\wezterm.exe" or "/wezterm"),
+		"cli", "split-pane", "--" .. side,
+		"--pane-id", tostring(target:pane_id()),
+		"--move-pane-id", tostring(pane:pane_id()),
+	}
+	local ok, _, stderr = wezterm.run_child_process(args)
+	if not ok then
+		wezterm.log_error("split-pane: " .. stderr)
+		window:toast_notification("WezTerm", "Não foi possível mover o painel", nil, 4000)
+	end
+end
+
+local detach_pane = wezterm.action_callback(function(_, pane)
+	if #pane:tab():panes() > 1 then
+		pane:move_to_new_tab()
+		pane:activate()
+	end
+end)
+
+local bring_pane = wezterm.action_callback(function(window, pane)
+	local choices = {}
+	for _, info in ipairs(window:mux_window():tabs_with_info()) do
+		if not info.is_active then
+			local name = info.tab:get_title()
+			for _, other in ipairs(info.tab:panes()) do
+				local label = "Aba " .. (info.index + 1) .. (name ~= "" and " (" .. name .. ")" or "")
+				table.insert(choices, { id = tostring(other:pane_id()), label = label .. "  " .. other:get_title() })
+			end
+		end
+	end
+	if #choices == 0 then
+		window:toast_notification("WezTerm", "Não há painéis em outras abas", nil, 4000)
+		return
+	end
+	window:perform_action(
+		act.InputSelector({
+			title = "Trazer painel",
+			choices = choices,
+			fuzzy = true,
+			action = wezterm.action_callback(function(win, target, id)
+				local moved = id and wezterm.mux.get_pane(tonumber(id))
+				if moved then
+					move_pane_beside(win, moved, wezterm.mux.get_pane(target:pane_id()), "right")
+					moved:activate()
+				end
+			end),
+		}),
+		pane
+	)
+end)
+
+-- The neighbour the pane turns around, and the side of it the pane is on: one
+-- sharing the whole edge, else the one sharing the longest stretch of it.
+-- (Turning around the whole tab would need --top-level, which miscalculates
+-- sizes and loses panes when moving within a tab.)
+local function find_pivot(infos, me)
+	local best
+	local function overlap(a, a_len, b, b_len)
+		return math.min(a + a_len, b + b_len) - math.max(a, b)
+	end
+	for _, o in ipairs(infos) do
+		local side
+		-- Neighbours are one divider cell apart.
+		if o.left + o.width + 1 == me.left then
+			side = "right"
+		elseif me.left + me.width + 1 == o.left then
+			side = "left"
+		elseif o.top + o.height + 1 == me.top then
+			side = "bottom"
+		elseif me.top + me.height + 1 == o.top then
+			side = "top"
+		end
+		if side then
+			local shared, exact
+			if side == "left" or side == "right" then
+				shared = overlap(o.top, o.height, me.top, me.height)
+				exact = o.top == me.top and o.height == me.height
+			else
+				shared = overlap(o.left, o.width, me.left, me.width)
+				exact = o.left == me.left and o.width == me.width
+			end
+			local score = shared + (exact and 10000 or 0)
+			if shared > 0 and (not best or score > best.score) then
+				best = { pane = o.pane, index = o.index, side = side, score = score }
+			end
+		end
+	end
+	return best
+end
+
+-- Clockwise: right -> below -> left -> above.
+local CLOCKWISE = { right = "bottom", bottom = "left", left = "top", top = "right" }
+local COUNTERCLOCKWISE = { right = "top", top = "left", left = "bottom", bottom = "right" }
+
+local OPPOSITE = { left = "right", right = "left", top = "bottom", bottom = "top" }
+
+local function rotate_pane(turn)
+	return wezterm.action_callback(function(window, pane)
+		local tab = pane:tab()
+		tab:set_zoomed(false)
+		local infos = tab:panes_with_info()
+		for _, info in ipairs(infos) do
+			if info.pane:pane_id() == pane:pane_id() then
+				local pivot = find_pivot(infos, info)
+				if pivot then
+					local side = turn[pivot.side]
+					-- WezTerm looks the target up by its index from before the
+					-- move, so the moved pane must come after the target.
+					if info.index > pivot.index then
+						move_pane_beside(window, info.pane, pivot.pane, side)
+					else
+						move_pane_beside(window, pivot.pane, info.pane, OPPOSITE[side])
+					end
+					info.pane:activate()
+				end
+				return
+			end
+		end
+	end)
+end
+local rotate_clockwise = rotate_pane(CLOCKWISE)
+local rotate_counterclockwise = rotate_pane(COUNTERCLOCKWISE)
+
 local CHEATSHEET = {
 	{ "── ABAS ──", NOP },
 	{ "Nova aba                      Ctrl+Shift+T", act.SpawnTab("CurrentPaneDomain") },
@@ -283,6 +418,10 @@ local CHEATSHEET = {
 	{ "Escolher painel por letra     (seletor)", act.PaneSelect({ mode = "Activate" }) },
 	{ "Redimensionar (modo)          Ctrl+Shift+E → h/j/k/l, Esc sai", act.ActivateKeyTable({ name = "resize_pane", one_shot = false }) },
 	{ "Zoom no painel (alterna)      Ctrl+Shift+Z", act.TogglePaneZoomState },
+	{ "Separar painel em nova aba    Ctrl+Shift+F3", detach_pane },
+	{ "Trazer painel de outra aba    Ctrl+Shift+F4", bring_pane },
+	{ "Girar painel (horário)        Ctrl+Shift+F5  (direita → baixo → esquerda → cima)", rotate_clockwise },
+	{ "Girar painel (anti-horário)   Ctrl+Shift+F6", rotate_counterclockwise },
 
 	{ "── TEXTO E BUSCA ──", NOP },
 	{ "Copiar                        Ctrl+Shift+C", NOP },
@@ -367,6 +506,10 @@ config.keys = {
 	{ key = "e", mods = "CTRL|SHIFT", action = act.ActivateKeyTable({ name = "resize_pane", one_shot = false }) },
 	{ key = "o", mods = "CTRL|SHIFT", action = wezterm.action_callback(open_selection) },
 	{ key = "F2", mods = "CTRL|SHIFT", action = rename_tab },
+	{ key = "F3", mods = "CTRL|SHIFT", action = detach_pane },
+	{ key = "F4", mods = "CTRL|SHIFT", action = bring_pane },
+	{ key = "F5", mods = "CTRL|SHIFT", action = rotate_clockwise },
+	{ key = "F6", mods = "CTRL|SHIFT", action = rotate_counterclockwise },
 	{
 		key = "F1",
 		-- Inside nvim, F1 belongs to nvim (its own Vim cheat sheet).
