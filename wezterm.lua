@@ -784,7 +784,19 @@ local RESIZE_BAND_COLOR = "#f6c177"
 local RESIZE_BAND_PX = 6
 -- Fancy tab bar height at 96 dpi; it follows window_frame.font_size.
 local TAB_BAR_PX = 30
-local RESIZE_STEP = 3
+-- A tap moves one cell. Holding starts gliding after HOLD_SECONDS, well before
+-- the system's key repeat, and speeds up from MIN to MAX cells per second.
+local HOLD_SECONDS = 0.12
+local GLIDE_MIN_SPEED = 20
+local GLIDE_MAX_SPEED = 140
+local GLIDE_RAMP_SECONDS = 1.0
+local FRAME_SECONDS = 0.008
+-- Repeats already queued when the key is released must not count as a new tap.
+local REPEAT_TAIL_SECONDS = 0.06
+-- Presses closer than this are the system repeating a held key.
+local REPEAT_GAP_SECONDS = 0.1
+-- No system starts repeating a key sooner than this: earlier presses are taps.
+local REPEAT_DELAY_SECONDS = 0.2
 
 -- Nothing in the API says which divider a pane resizes, so probe it. Returns
 -- the pane ids on each side of it and those that shrink either way, or nil.
@@ -917,40 +929,139 @@ local function enter_resize(window, pane)
 	end
 end
 
+local function now_seconds()
+	return tonumber(wezterm.time.now():format("%s%.f"))
+end
+
+-- WezTerm has no key-release event, so a helper reports through a file whether
+-- the key is still down (X11 only; elsewhere key repeats keep the glide alive).
+local watch_count = 0
+local function watch_key(key)
+	if is_windows then
+		return nil
+	end
+	watch_count = watch_count + 1
+	local dir = os.getenv("XDG_RUNTIME_DIR") or "/tmp"
+	local path = string.format("%s/wezterm-key-%d-%d", dir, math.floor(now_seconds() * 1000), watch_count)
+	local keysym = key:gsub("Arrow$", "")
+	wezterm.background_child_process({ "python3", "-IS", wezterm.config_dir .. "/key-watch.py", keysym, path })
+	return path
+end
+
+local holds = {}
+local released_at = {}
+local REVERSE = { Left = "Right", Right = "Left", Up = "Down", Down = "Up" }
+
+local function release(direction, now)
+	if holds[direction] and holds[direction].watch then
+		os.remove(holds[direction].watch)
+	end
+	if holds[direction] and now - holds[direction].since > REPEAT_DELAY_SECONDS then
+		released_at[direction] = now
+	end
+	holds[direction] = nil
+end
+
+local function still_held(hold, now)
+	local file = hold.watch and io.open(hold.watch, "r")
+	if file then
+		local state = file:read("*a")
+		file:close()
+		hold.seen_down = hold.seen_down or state == "down"
+		if state == "down" then
+			return true
+		elseif hold.seen_down then
+			return false
+		end
+	end
+	-- No word from the helper: only key repeats prove the key is held.
+	if hold.repeated then
+		return now - hold.repeated < REPEAT_GAP_SECONDS
+	end
+	return not file and now - hold.since < 0.6
+end
+
+-- Whole cells the glide covers since the last frame.
+local function glide_cells(hold, now)
+	local held = now - hold.since - HOLD_SECONDS
+	local proven = hold.seen_down or hold.repeated
+	if held <= 0 or not proven then
+		hold.at = now
+		return 0
+	end
+	local ramp = math.min(1, held / GLIDE_RAMP_SECONDS)
+	local speed = GLIDE_MIN_SPEED + (GLIDE_MAX_SPEED - GLIDE_MIN_SPEED) * ramp * ramp
+	local distance = hold.carry + speed * (now - hold.at)
+	hold.at = now
+	hold.carry = distance % 1
+	return math.floor(distance)
+end
+
 -- Divider and band move in the same frame: the reload that repaints the band
--- blocks the window until both are in place. Keys pressed meanwhile add up and
--- are applied together in the next step, so a held key never lags behind.
-local owed = {}
+-- blocks the window until both are in place.
 local stepping = false
 local function resize_step(window, pane)
-	local steps = owed
-	owed = {}
-	if not resize_state(window) or not next(steps) then
-		stepping = false
-		return
-	end
 	-- The pane may have closed meanwhile; never leave `stepping` stuck.
 	local ok, err = pcall(function()
-		for direction, cells in pairs(steps) do
-			local allowed = safe_cells(window, pane, direction, cells)
-			if allowed > 0 then
-				window:perform_action(act.AdjustPaneSize({ direction, allowed }), pane)
+		local now, moved = now_seconds(), false
+		for _, direction in ipairs({ "Left", "Right", "Up", "Down" }) do
+			local hold = holds[direction]
+			if hold then
+				local cells = hold.taps
+				hold.taps = 0
+				if not resize_state(window) or not still_held(hold, now) then
+					release(direction, now)
+				else
+					cells = cells + glide_cells(hold, now)
+				end
+				cells = cells > 0 and resize_state(window) and safe_cells(window, pane, direction, cells) or 0
+				if cells > 0 then
+					window:perform_action(act.AdjustPaneSize({ direction, cells }), pane)
+					moved = true
+				end
 			end
 		end
-		draw_bands(window, pane)
+		if moved then
+			draw_bands(window, pane)
+		end
 	end)
 	if not ok then
-		stepping = false
 		wezterm.log_error("redimensionar: " .. tostring(err))
+		for direction in pairs(REVERSE) do
+			release(direction, 0)
+		end
+	end
+	if not next(holds) then
+		stepping = false
 		return
 	end
-	wezterm.time.call_after(0.001, function()
+	wezterm.time.call_after(FRAME_SECONDS, function()
 		resize_step(window, pane)
 	end)
 end
 
-local function resize_by(window, pane, direction)
-	owed[direction] = (owed[direction] or 0) + RESIZE_STEP
+local function resize_by(window, pane, press)
+	local direction, now = press.direction, now_seconds()
+	local hold, taps = holds[direction], 1
+	if hold and now - hold.since < REPEAT_DELAY_SECONDS then
+		taps = hold.taps + 1
+		release(direction, now)
+	elseif hold then
+		if not hold.seen_down then
+			if now - hold.pressed < REPEAT_GAP_SECONDS then
+				hold.repeated = now
+			else
+				hold.taps = hold.taps + 1
+			end
+			hold.pressed = now
+		end
+		return
+	end
+	if now - (released_at[direction] or 0) < REPEAT_TAIL_SECONDS then
+		return
+	end
+	release(REVERSE[direction], now)
+	holds[direction] = { since = now, at = now, pressed = now, carry = 0, taps = taps, watch = watch_key(press.key) }
 	if not stepping then
 		stepping = true
 		resize_step(window, pane)
@@ -1124,8 +1235,8 @@ local function mode_key(key, mods, run, arg)
 end
 for _, entry in ipairs({ { "h", "Left" }, { "l", "Right" }, { "k", "Up" }, { "j", "Down" } }) do
 	local letter, direction = entry[1], entry[2]
-	mode_key(letter, "NONE", resize_by, direction)
-	mode_key(direction .. "Arrow", "NONE", resize_by, direction)
+	mode_key(letter, "NONE", resize_by, { key = letter, direction = direction })
+	mode_key(direction .. "Arrow", "NONE", resize_by, { key = direction .. "Arrow", direction = direction })
 	mode_key(direction .. "Arrow", "CTRL|SHIFT", resize_neighbour, direction)
 end
 mode_key("Escape", "NONE", leave_resize)
