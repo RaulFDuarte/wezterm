@@ -324,11 +324,15 @@ local bring_pane = wezterm.action_callback(function(window, pane)
 	)
 end)
 
--- The neighbour the pane turns around, and the side of it the pane is on: one
--- sharing the whole edge, else the one sharing the longest stretch of it.
--- (Turning around the whole tab would need --top-level, which miscalculates
+local OPPOSITE = { left = "right", right = "left", top = "bottom", bottom = "top" }
+
+-- The neighbour to move around so the pane ends up on side `wanted` of it.
+-- Prefers one sharing the whole edge, then the one lying in the wanted
+-- direction, then the longest stretch of shared edge. Nil when the pane is
+-- already there.
+-- (Moving around the whole tab would need --top-level, which miscalculates
 -- sizes and loses panes when moving within a tab.)
-local function find_pivot(infos, me)
+local function find_pivot(infos, me, wanted)
 	local best
 	local function overlap(a, a_len, b, b_len)
 		return math.min(a + a_len, b + b_len) - math.max(a, b)
@@ -345,7 +349,7 @@ local function find_pivot(infos, me)
 		elseif me.top + me.height + 1 == o.top then
 			side = "top"
 		end
-		if side then
+		if side and side ~= wanted then
 			local shared, exact
 			if side == "left" or side == "right" then
 				shared = overlap(o.top, o.height, me.top, me.height)
@@ -354,31 +358,24 @@ local function find_pivot(infos, me)
 				shared = overlap(o.left, o.width, me.left, me.width)
 				exact = o.left == me.left and o.width == me.width
 			end
-			local score = shared + (exact and 10000 or 0)
+			local score = shared + (exact and 20000 or 0) + (side == OPPOSITE[wanted] and 10000 or 0)
 			if shared > 0 and (not best or score > best.score) then
-				best = { pane = o.pane, index = o.index, side = side, score = score }
+				best = { pane = o.pane, index = o.index, score = score }
 			end
 		end
 	end
 	return best
 end
 
--- Clockwise: right -> below -> left -> above.
-local CLOCKWISE = { right = "bottom", bottom = "left", left = "top", top = "right" }
-local COUNTERCLOCKWISE = { right = "top", top = "left", left = "bottom", bottom = "right" }
-
-local OPPOSITE = { left = "right", right = "left", top = "bottom", bottom = "top" }
-
-local function rotate_pane(turn)
+local function place_pane(side)
 	return wezterm.action_callback(function(window, pane)
 		local tab = pane:tab()
 		tab:set_zoomed(false)
 		local infos = tab:panes_with_info()
 		for _, info in ipairs(infos) do
 			if info.pane:pane_id() == pane:pane_id() then
-				local pivot = find_pivot(infos, info)
+				local pivot = find_pivot(infos, info, side)
 				if pivot then
-					local side = turn[pivot.side]
 					-- WezTerm looks the target up by its index from before the
 					-- move, so the moved pane must come after the target.
 					if info.index > pivot.index then
@@ -393,8 +390,10 @@ local function rotate_pane(turn)
 		end
 	end)
 end
-local rotate_clockwise = rotate_pane(CLOCKWISE)
-local rotate_counterclockwise = rotate_pane(COUNTERCLOCKWISE)
+local place_left = place_pane("left")
+local place_right = place_pane("right")
+local place_above = place_pane("top")
+local place_below = place_pane("bottom")
 
 local CHEATSHEET = {
 	{ "── ABAS ──", NOP },
@@ -418,10 +417,12 @@ local CHEATSHEET = {
 	{ "Escolher painel por letra     (seletor)", act.PaneSelect({ mode = "Activate" }) },
 	{ "Redimensionar (modo)          Ctrl+Shift+E → h/j/k/l, Esc sai", act.ActivateKeyTable({ name = "resize_pane", one_shot = false }) },
 	{ "Zoom no painel (alterna)      Ctrl+Shift+Z", act.TogglePaneZoomState },
-	{ "Separar painel em nova aba    Ctrl+Shift+F3", detach_pane },
-	{ "Trazer painel de outra aba    Ctrl+Shift+F4", bring_pane },
-	{ "Girar painel (horário)        Ctrl+Shift+F5  (direita → baixo → esquerda → cima)", rotate_clockwise },
-	{ "Girar painel (anti-horário)   Ctrl+Shift+F6", rotate_counterclockwise },
+	{ "Mover painel: esquerda        Alt+Shift+←", place_left },
+	{ "Mover painel: direita         Alt+Shift+→", place_right },
+	{ "Mover painel: cima            Alt+Shift+↑", place_above },
+	{ "Mover painel: baixo           Alt+Shift+↓", place_below },
+	{ "Separar painel em nova aba    Alt+Shift+PgUp", detach_pane },
+	{ "Trazer painel de outra aba    Alt+Shift+PgDn", bring_pane },
 
 	{ "── TEXTO E BUSCA ──", NOP },
 	{ "Copiar                        Ctrl+Shift+C", NOP },
@@ -506,10 +507,12 @@ config.keys = {
 	{ key = "e", mods = "CTRL|SHIFT", action = act.ActivateKeyTable({ name = "resize_pane", one_shot = false }) },
 	{ key = "o", mods = "CTRL|SHIFT", action = wezterm.action_callback(open_selection) },
 	{ key = "F2", mods = "CTRL|SHIFT", action = rename_tab },
-	{ key = "F3", mods = "CTRL|SHIFT", action = detach_pane },
-	{ key = "F4", mods = "CTRL|SHIFT", action = bring_pane },
-	{ key = "F5", mods = "CTRL|SHIFT", action = rotate_clockwise },
-	{ key = "F6", mods = "CTRL|SHIFT", action = rotate_counterclockwise },
+	{ key = "LeftArrow", mods = "ALT|SHIFT", action = place_left },
+	{ key = "RightArrow", mods = "ALT|SHIFT", action = place_right },
+	{ key = "UpArrow", mods = "ALT|SHIFT", action = place_above },
+	{ key = "DownArrow", mods = "ALT|SHIFT", action = place_below },
+	{ key = "PageUp", mods = "ALT|SHIFT", action = detach_pane },
+	{ key = "PageDown", mods = "ALT|SHIFT", action = bring_pane },
 	{
 		key = "F1",
 		-- Inside nvim, F1 belongs to nvim (its own Vim cheat sheet).
