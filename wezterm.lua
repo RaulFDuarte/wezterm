@@ -250,12 +250,24 @@ table.insert(config.hyperlink_rules, {
 	highlight = 1,
 })
 
+-- An explicit tab title wins over the active pane's title; an empty one goes
+-- back to automatic.
+local rename_tab = act.PromptInputLine({
+	description = "Nome da aba (vazio = automático, Esc cancela)",
+	action = wezterm.action_callback(function(window, _, line)
+		if line then
+			window:active_tab():set_title(line)
+		end
+	end),
+})
+
 local CHEATSHEET = {
 	{ "── ABAS ──", NOP },
 	{ "Nova aba                      Ctrl+Shift+T", act.SpawnTab("CurrentPaneDomain") },
 	{ "Fechar aba                    Ctrl+Shift+W", act.CloseCurrentTab({ confirm = true }) },
 	{ "Próxima aba                   Ctrl+Tab", act.ActivateTabRelative(1) },
 	{ "Aba anterior                  Ctrl+Shift+Tab", act.ActivateTabRelative(-1) },
+	{ "Renomear aba                  Ctrl+Shift+F2", rename_tab },
 	{ "Mover aba p/ direita          Ctrl+Shift+PgDn", act.MoveTabRelative(1) },
 	{ "Mover aba p/ esquerda         Ctrl+Shift+PgUp", act.MoveTabRelative(-1) },
 	{ "Ir direto p/ aba N (1-9)      Alt+1 … Alt+9", NOP },
@@ -354,6 +366,7 @@ config.keys = {
 	{ key = "q", mods = "CTRL|SHIFT", action = act.CloseCurrentPane({ confirm = true }) },
 	{ key = "e", mods = "CTRL|SHIFT", action = act.ActivateKeyTable({ name = "resize_pane", one_shot = false }) },
 	{ key = "o", mods = "CTRL|SHIFT", action = wezterm.action_callback(open_selection) },
+	{ key = "F2", mods = "CTRL|SHIFT", action = rename_tab },
 	{
 		key = "F1",
 		-- Inside nvim, F1 belongs to nvim (its own Vim cheat sheet).
