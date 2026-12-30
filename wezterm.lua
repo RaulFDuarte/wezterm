@@ -277,15 +277,16 @@ local rename_tab = act.PromptInputLine({
 -- detaches the pane before splitting and drops it if the split then fails, so
 -- refuse targets with no room.
 local MIN_SPLIT_CELLS = 5
+local WEZTERM_CLI = wezterm.executable_dir .. (is_windows and "\\wezterm.exe" or "/wezterm")
 local function move_pane_beside(window, pane, target, side)
 	local dims = target:get_dimensions()
 	local room = (side == "left" or side == "right") and dims.cols or dims.viewport_rows
 	if room < MIN_SPLIT_CELLS then
 		window:toast_notification("WezTerm", "Painel pequeno demais para dividir", nil, 4000)
-		return
+		return false
 	end
 	local args = {
-		wezterm.executable_dir .. (is_windows and "\\wezterm.exe" or "/wezterm"),
+		WEZTERM_CLI,
 		"cli", "split-pane", "--" .. side,
 		"--pane-id", tostring(target:pane_id()),
 		"--move-pane-id", tostring(pane:pane_id()),
@@ -295,6 +296,7 @@ local function move_pane_beside(window, pane, target, side)
 		wezterm.log_error("split-pane: " .. stderr)
 		window:toast_notification("WezTerm", "Não foi possível mover o painel", nil, 4000)
 	end
+	return ok
 end
 
 local detach_pane = wezterm.action_callback(function(_, pane)
@@ -372,34 +374,226 @@ local function find_pivot(infos, me, wanted)
 			end
 			local score = shared + (exact and 20000 or 0) + (side == OPPOSITE[wanted] and 10000 or 0)
 			if shared > 0 and (not best or score > best.score) then
-				best = { pane = o.pane, index = o.index, score = score }
+				best = { pane = o.pane, exact = exact, score = score }
 			end
 		end
 	end
 	return best
 end
 
-local function place_pane(side)
-	return wezterm.action_callback(function(window, pane)
-		local tab = pane:tab()
-		tab:set_zoomed(false)
-		local infos = tab:panes_with_info()
-		for _, info in ipairs(infos) do
-			if info.pane:pane_id() == pane:pane_id() then
-				local pivot = find_pivot(infos, info, side)
-				if pivot then
-					-- WezTerm looks the target up by its index from before the
-					-- move, so the moved pane must come after the target.
-					if info.index > pivot.index then
-						move_pane_beside(window, info.pane, pivot.pane, side)
-					else
-						move_pane_beside(window, pivot.pane, info.pane, OPPOSITE[side])
-					end
-					info.pane:activate()
+local function rect(info)
+	return { left = info.left, top = info.top, right = info.left + info.width, bottom = info.top + info.height }
+end
+
+local function rects_by_id(tab)
+	local rects = {}
+	for _, info in ipairs(tab:panes_with_info()) do
+		rects[info.pane:pane_id()] = rect(info)
+	end
+	return rects
+end
+
+local function union(a, b)
+	return {
+		left = math.min(a.left, b.left),
+		top = math.min(a.top, b.top),
+		right = math.max(a.right, b.right),
+		bottom = math.max(a.bottom, b.bottom),
+	}
+end
+
+-- Whether dragging dividers alone can turn every `now` into its `want`: the
+-- same straight cuts must split the items in both layouts, all the way down.
+local function reachable(items)
+	if #items == 1 then
+		return true
+	end
+	for _, axis in ipairs({ { "left", "right" }, { "top", "bottom" } }) do
+		local first, last = axis[1], axis[2]
+		for _, pivot in ipairs(items) do
+			local a, b = {}, {}
+			local a_now, a_want, b_now, b_want = 0, 0, math.huge, math.huge
+			for _, item in ipairs(items) do
+				if item.now[last] <= pivot.now[last] then
+					table.insert(a, item)
+					a_now, a_want = math.max(a_now, item.now[last]), math.max(a_want, item.want[last])
+				else
+					table.insert(b, item)
+					b_now, b_want = math.min(b_now, item.now[first]), math.min(b_want, item.want[first])
 				end
-				return
+			end
+			if #b > 0 and a_now < b_now and a_want < b_want and reachable(a) and reachable(b) then
+				return true
 			end
 		end
+	end
+	return false
+end
+
+-- WezTerm hands the room of a moved pane to whichever pane is next to it in its
+-- split tree. Put the dividers back so every pane matches `targets` (pane id ->
+-- edges; missing edges are free), with the `pair` of panes just moved filling
+-- `both`. Layouts dividers cannot reach (a swap across a 2x2 grid) stay as is.
+local MAX_ROUNDS = 4
+local function fit_layout(tab, targets, pair, both)
+	local rects = rects_by_id(tab)
+	local items = { { now = union(rects[pair[1]], rects[pair[2]]), want = both } }
+	-- The pair goes first: the divider around it is the one that moved.
+	local order = { pair[1], pair[2] }
+	for _, info in ipairs(tab:panes_with_info()) do
+		local id = info.pane:pane_id()
+		if id ~= pair[1] and id ~= pair[2] then
+			table.insert(items, { now = rects[id], want = targets[id] })
+			table.insert(order, id)
+		end
+	end
+	if not reachable(items) then
+		return
+	end
+
+	local function distance()
+		local total, wrong = 0, {}
+		local now = rects_by_id(tab)
+		for _, id in ipairs(order) do
+			for _, edge in ipairs({ "right", "left", "bottom", "top" }) do
+				local delta = (targets[id][edge] or now[id][edge]) - now[id][edge]
+				if delta ~= 0 then
+					total = total + math.abs(delta)
+					table.insert(wrong, { id = id, delta = delta, horizontal = edge == "left" or edge == "right" })
+				end
+			end
+		end
+		return total, wrong
+	end
+	local function nudge(id, horizontal, delta)
+		local direction = horizontal and (delta > 0 and "Right" or "Left") or (delta > 0 and "Down" or "Up")
+		-- The CLI resizes around the active pane.
+		wezterm.mux.get_pane(id):activate()
+		wezterm.run_child_process({
+			WEZTERM_CLI, "cli", "adjust-pane-size",
+			"--pane-id", tostring(id), "--amount", tostring(math.abs(delta)), direction,
+		})
+	end
+
+	-- A pane only reaches some dividers and nothing tells which, so try each
+	-- nudge and keep the one that lands closest.
+	for _ = 1, MAX_ROUNDS do
+		local total, wrong = distance()
+		local best, best_total = nil, total
+		for _, w in ipairs(wrong) do
+			nudge(w.id, w.horizontal, w.delta)
+			local new_total = distance()
+			if new_total == 0 then
+				return
+			end
+			if new_total < best_total then
+				best, best_total = w, new_total
+			end
+			nudge(w.id, w.horizontal, -w.delta)
+		end
+		if not best then
+			return
+		end
+		nudge(best.id, best.horizontal, best.delta)
+	end
+end
+
+-- Put `pane` on `side` of `other`, both in the same tab.
+local function arrange(window, tab, pane, other, side)
+	-- WezTerm looks the target up by its index from before the move, so the
+	-- moved pane must come after the target.
+	for _, info in ipairs(tab:panes_with_info()) do
+		local id = info.pane:pane_id()
+		if id == other:pane_id() then
+			return move_pane_beside(window, pane, other, side)
+		elseif id == pane:pane_id() then
+			return move_pane_beside(window, other, pane, OPPOSITE[side])
+		end
+	end
+end
+
+local function place_pane_now(window, pane, side)
+	local tab = pane:tab()
+	tab:set_zoomed(false)
+	local infos = tab:panes_with_info()
+	local me
+	for _, info in ipairs(infos) do
+		if info.pane:pane_id() == pane:pane_id() then
+			me = info
+		end
+	end
+	local pivot = me and find_pivot(infos, me, side)
+	if not pivot then
+		return
+	end
+	if not pivot.exact then
+		arrange(window, tab, pane, pivot.pane, side)
+		pane:activate()
+		return
+	end
+
+	-- The two panes share the room they had together; nobody else changes size.
+	local targets = rects_by_id(tab)
+	local mine, theirs = targets[me.pane:pane_id()], targets[pivot.pane:pane_id()]
+	local both = union(mine, theirs)
+	local pair = { me.pane:pane_id(), pivot.pane:pane_id() }
+	local was_row = mine.top == theirs.top and mine.bottom == theirs.bottom
+	local to_row = side == "left" or side == "right"
+	local function set_pair(row)
+		local edges = row and { top = both.top, bottom = both.bottom } or { left = both.left, right = both.right }
+		targets[pair[1]], targets[pair[2]] = edges, edges
+	end
+
+	-- Swapping along the same axis goes through the other one: the divider
+	-- around the pair is only reachable while the pair is split across it.
+	local room = was_row and me.height or me.width
+	if was_row == to_row and room >= MIN_SPLIT_CELLS then
+		if not arrange(window, tab, pane, pivot.pane, to_row and "bottom" or "right") then
+			return
+		end
+		set_pair(not to_row)
+		fit_layout(tab, targets, pair, both)
+	end
+	if arrange(window, tab, pane, pivot.pane, side) then
+		set_pair(to_row)
+		if was_row == to_row then
+			-- A swap keeps each pane's own size.
+			local first, last = "left", "right"
+			if not to_row then
+				first, last = "top", "bottom"
+			end
+			local size = mine[last] - mine[first]
+			local edges = {}
+			for k, v in pairs(targets[pair[1]]) do
+				edges[k] = v
+			end
+			edges[first] = side == first and both[first] or both[last] - size
+			edges[last] = edges[first] + size
+			targets[pair[1]] = edges
+		end
+		fit_layout(tab, targets, pair, both)
+	end
+	pane:activate()
+end
+
+-- Moves run child processes, so keys pressed meanwhile wait for their turn.
+local pending_moves = {}
+local moving = false
+local function place_pane(side)
+	return wezterm.action_callback(function(window, pane)
+		table.insert(pending_moves, { window = window, pane = pane, side = side })
+		if moving then
+			return
+		end
+		moving = true
+		while #pending_moves > 0 do
+			local move = table.remove(pending_moves, 1)
+			local ok, err = pcall(place_pane_now, move.window, move.pane, move.side)
+			if not ok then
+				wezterm.log_error("mover painel: " .. tostring(err))
+			end
+		end
+		moving = false
 	end)
 end
 local place_left = place_pane("left")
