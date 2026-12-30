@@ -90,6 +90,9 @@ end
 
 wezterm.on("window-focus-changed", function(window)
 	local overrides = window:get_config_overrides() or {}
+	-- Changing window ends the resize mode.
+	overrides.background = nil
+	wezterm.GLOBAL.resize = nil
 	local text_hsb, pane_hsb, opacity
 	if not window:is_focused() then
 		text_hsb = UNFOCUSED_FOREGROUND_TEXT_HSB
@@ -393,6 +396,16 @@ local function rects_by_id(tab)
 	return rects
 end
 
+local function adjust_pane(id, horizontal, delta)
+	local direction = horizontal and (delta > 0 and "Right" or "Left") or (delta > 0 and "Down" or "Up")
+	-- The CLI resizes around the active pane.
+	wezterm.mux.get_pane(id):activate()
+	wezterm.run_child_process({
+		WEZTERM_CLI, "cli", "adjust-pane-size",
+		"--pane-id", tostring(id), "--amount", tostring(math.abs(delta)), direction,
+	})
+end
+
 local function union(a, b)
 	return {
 		left = math.min(a.left, b.left),
@@ -465,23 +478,13 @@ local function fit_layout(tab, targets, pair, both)
 		end
 		return total, wrong
 	end
-	local function nudge(id, horizontal, delta)
-		local direction = horizontal and (delta > 0 and "Right" or "Left") or (delta > 0 and "Down" or "Up")
-		-- The CLI resizes around the active pane.
-		wezterm.mux.get_pane(id):activate()
-		wezterm.run_child_process({
-			WEZTERM_CLI, "cli", "adjust-pane-size",
-			"--pane-id", tostring(id), "--amount", tostring(math.abs(delta)), direction,
-		})
-	end
-
 	-- A pane only reaches some dividers and nothing tells which, so try each
 	-- nudge and keep the one that lands closest.
 	for _ = 1, MAX_ROUNDS do
 		local total, wrong = distance()
 		local best, best_total = nil, total
 		for _, w in ipairs(wrong) do
-			nudge(w.id, w.horizontal, w.delta)
+			adjust_pane(w.id, w.horizontal, w.delta)
 			local new_total = distance()
 			if new_total == 0 then
 				return
@@ -489,12 +492,12 @@ local function fit_layout(tab, targets, pair, both)
 			if new_total < best_total then
 				best, best_total = w, new_total
 			end
-			nudge(w.id, w.horizontal, -w.delta)
+			adjust_pane(w.id, w.horizontal, -w.delta)
 		end
 		if not best then
 			return
 		end
-		nudge(best.id, best.horizontal, best.delta)
+		adjust_pane(best.id, best.horizontal, best.delta)
 	end
 end
 
@@ -601,6 +604,153 @@ local place_right = place_pane("right")
 local place_above = place_pane("top")
 local place_below = place_pane("bottom")
 
+-- Resize mode paints a band behind the dividers the arrows move. WezTerm cannot
+-- colour a single split line, so the bands are extra background layers.
+local RESIZE_BAND_COLOR = "#f6c177"
+local RESIZE_BAND_PX = 6
+-- Fancy tab bar height at 96 dpi; it follows window_frame.font_size.
+local TAB_BAR_PX = 30
+local RESIZE_STEP = 3
+-- Redrawing reloads the config (~70 ms), so wait for a held key to stop.
+local REDRAW_DELAY_SECONDS = 0.08
+
+-- Nothing in the API says which divider a pane resizes, so nudge by one cell
+-- and look. Returns the pane ids on each side of it, or nil if none moves.
+local function probe_divider(tab, pane, horizontal)
+	local first, last = "left", "right"
+	if not horizontal then
+		first, last = "top", "bottom"
+	end
+	local before = rects_by_id(tab)
+	for _, delta in ipairs({ 1, -1 }) do
+		adjust_pane(pane:pane_id(), horizontal, delta)
+		local after = rects_by_id(tab)
+		-- Dividers nested on the far side shift along; the real one is the first.
+		local line = math.huge
+		for id, was in pairs(before) do
+			if after[id][last] ~= was[last] then
+				line = math.min(line, was[last])
+			end
+		end
+		if line < math.huge then
+			adjust_pane(pane:pane_id(), horizontal, -delta)
+			local divider = { horizontal = horizontal, before = {}, after = {} }
+			for id, was in pairs(before) do
+				if was[last] == line and after[id][last] ~= was[last] then
+					table.insert(divider.before, id)
+				elseif was[first] == line + 1 and after[id][first] ~= was[first] then
+					table.insert(divider.after, id)
+				end
+			end
+			return divider
+		end
+	end
+	return nil
+end
+
+local function band_layer(window, tab, divider)
+	local rects = rects_by_id(tab)
+	local a, b
+	for _, id in ipairs(divider.before) do
+		if not rects[id] then
+			return nil
+		end
+		a = a and union(a, rects[id]) or rects[id]
+	end
+	for _, id in ipairs(divider.after) do
+		if not rects[id] then
+			return nil
+		end
+		b = b and union(b, rects[id]) or rects[id]
+	end
+	if not a or not b then
+		return nil
+	end
+	local size = tab:get_size()
+	local cell_w, cell_h = size.pixel_width / size.cols, size.pixel_height / size.rows
+	local x0, y0 = config.window_padding.left, config.window_padding.top
+	if #window:mux_window():tabs() > 1 then
+		y0 = y0 + math.floor(TAB_BAR_PX * window:get_dimensions().dpi / 96 + 0.5)
+	end
+	local both = union(a, b)
+	local layer = { source = { Color = RESIZE_BAND_COLOR }, repeat_x = "NoRepeat", repeat_y = "NoRepeat" }
+	if divider.horizontal then
+		layer.width = RESIZE_BAND_PX
+		layer.height = math.floor((both.bottom - both.top) * cell_h)
+		layer.horizontal_offset = math.floor(x0 + (a.right + 0.5) * cell_w - RESIZE_BAND_PX / 2)
+		layer.vertical_offset = math.floor(y0 + both.top * cell_h)
+	else
+		layer.width = math.floor((both.right - both.left) * cell_w)
+		layer.height = RESIZE_BAND_PX
+		layer.horizontal_offset = math.floor(x0 + both.left * cell_w)
+		layer.vertical_offset = math.floor(y0 + (a.bottom + 0.5) * cell_h - RESIZE_BAND_PX / 2)
+	end
+	return layer
+end
+
+-- Config reloads start a fresh Lua state, so the mode lives in GLOBAL. Each
+-- redraw reloads the config, which would drop an active key table and leak keys
+-- to the shell: the mode's keys are part of config.keys instead (see below).
+local function resize_state(window)
+	local state = wezterm.GLOBAL.resize
+	return state and state.window == window:window_id() and state or nil
+end
+
+local function draw_bands(window, pane)
+	local layers = {}
+	for _, divider in ipairs(resize_state(window).dividers) do
+		table.insert(layers, band_layer(window, pane:tab(), divider))
+	end
+	local overrides = window:get_config_overrides() or {}
+	overrides.background = #layers > 0 and layers or nil
+	window:set_config_overrides(overrides)
+end
+
+local function leave_resize(window)
+	wezterm.GLOBAL.resize = nil
+	local overrides = window:get_config_overrides() or {}
+	overrides.background = nil
+	window:set_config_overrides(overrides)
+end
+
+local function enter_resize(window, pane)
+	local tab = pane:tab()
+	tab:set_zoomed(false)
+	local dividers = {}
+	for _, horizontal in ipairs({ true, false }) do
+		table.insert(dividers, probe_divider(tab, pane, horizontal))
+	end
+	if #dividers > 0 then
+		wezterm.GLOBAL.resize = { window = window:window_id(), pane = pane:pane_id(), dividers = dividers, turn = 0 }
+		draw_bands(window, pane)
+	end
+end
+
+local function resize_by(window, pane, direction)
+	window:perform_action(act.AdjustPaneSize({ direction, RESIZE_STEP }), pane)
+	local turn = wezterm.GLOBAL.resize.turn + 1
+	wezterm.GLOBAL.resize.turn = turn
+	wezterm.time.call_after(REDRAW_DELAY_SECONDS, function()
+		local state = resize_state(window)
+		if state and state.turn == turn then
+			draw_bands(window, pane)
+		end
+	end)
+end
+
+local function resize_neighbour(window, pane, direction)
+	window:perform_action(act.ActivatePaneDirection(direction), pane)
+	enter_resize(window, pane:tab():active_pane())
+end
+
+-- Switching tab or pane some other way ends the mode.
+wezterm.on("update-status", function(window, pane)
+	local state = resize_state(window)
+	if state and state.pane ~= pane:pane_id() then
+		leave_resize(window)
+	end
+end)
+
 local CHEATSHEET = {
 	{ "── ABAS ──", NOP },
 	{ "Nova aba                      Ctrl+Shift+T", act.SpawnTab("CurrentPaneDomain") },
@@ -621,7 +771,7 @@ local CHEATSHEET = {
 	{ "Foco: cima                    Ctrl+Shift+↑", act.ActivatePaneDirection("Up") },
 	{ "Foco: baixo                   Ctrl+Shift+↓", act.ActivatePaneDirection("Down") },
 	{ "Escolher painel por letra     (seletor)", act.PaneSelect({ mode = "Activate" }) },
-	{ "Redimensionar (modo)          Ctrl+Shift+E → h/j/k/l, Esc sai", act.ActivateKeyTable({ name = "resize_pane", one_shot = false }) },
+	{ "Redimensionar (modo)          Ctrl+Shift+E → h/j/k/l, Esc sai", wezterm.action_callback(enter_resize) },
 	{ "Zoom no painel (alterna)      Ctrl+Shift+Z", act.TogglePaneZoomState },
 	{ "Mover painel: esquerda        Alt+Shift+←", place_left },
 	{ "Mover painel: direita         Alt+Shift+→", place_right },
@@ -710,7 +860,7 @@ local cheatsheet_selector = act.InputSelector({
 
 config.keys = {
 	{ key = "q", mods = "CTRL|SHIFT", action = act.CloseCurrentPane({ confirm = true }) },
-	{ key = "e", mods = "CTRL|SHIFT", action = act.ActivateKeyTable({ name = "resize_pane", one_shot = false }) },
+	{ key = "e", mods = "CTRL|SHIFT", action = wezterm.action_callback(enter_resize) },
 	{ key = "o", mods = "CTRL|SHIFT", action = wezterm.action_callback(open_selection) },
 	{ key = "F2", mods = "CTRL|SHIFT", action = rename_tab },
 	{ key = "LeftArrow", mods = "ALT|SHIFT", action = place_left },
@@ -735,20 +885,37 @@ config.keys = {
 
 -- Ctrl+Alt+arrows is taken by GNOME workspaces, so resizing gets its own mode:
 -- Ctrl+Shift+E, then h/j/k/l or arrows (repeat freely), Esc/Enter to leave.
-config.key_tables = {
-	resize_pane = {
-		{ key = "h", action = act.AdjustPaneSize({ "Left", 3 }) },
-		{ key = "LeftArrow", action = act.AdjustPaneSize({ "Left", 3 }) },
-		{ key = "l", action = act.AdjustPaneSize({ "Right", 3 }) },
-		{ key = "RightArrow", action = act.AdjustPaneSize({ "Right", 3 }) },
-		{ key = "k", action = act.AdjustPaneSize({ "Up", 3 }) },
-		{ key = "UpArrow", action = act.AdjustPaneSize({ "Up", 3 }) },
-		{ key = "j", action = act.AdjustPaneSize({ "Down", 3 }) },
-		{ key = "DownArrow", action = act.AdjustPaneSize({ "Down", 3 }) },
-		{ key = "Escape", action = "PopKeyTable" },
-		{ key = "Enter", action = "PopKeyTable" },
-	},
-}
+-- Ctrl+Shift+arrows switches pane without leaving it.
+-- Callbacks are looked up by creation order in the main Lua state, so create
+-- them on every load, in a fixed order, and only bind them during the mode.
+local mode_keys = {}
+local function mode_key(key, mods, run, arg)
+	table.insert(mode_keys, {
+		key = key,
+		mods = mods,
+		action = wezterm.action_callback(function(window, pane)
+			if resize_state(window) then
+				run(window, pane, arg)
+			else
+				-- Pressed before the reload that ends the mode.
+				window:perform_action(act.SendKey({ key = key, mods = mods }), pane)
+			end
+		end),
+	})
+end
+for _, entry in ipairs({ { "h", "Left" }, { "l", "Right" }, { "k", "Up" }, { "j", "Down" } }) do
+	local letter, direction = entry[1], entry[2]
+	mode_key(letter, "NONE", resize_by, direction)
+	mode_key(direction .. "Arrow", "NONE", resize_by, direction)
+	mode_key(direction .. "Arrow", "CTRL|SHIFT", resize_neighbour, direction)
+end
+mode_key("Escape", "NONE", leave_resize)
+mode_key("Enter", "NONE", leave_resize)
+if wezterm.GLOBAL.resize then
+	for _, binding in ipairs(mode_keys) do
+		table.insert(config.keys, binding)
+	end
+end
 
 -- Persist windows/tabs/panes (layout and cwd, not running processes) so the
 -- next launch comes back as it was. The plugin only saves while the GUI is
