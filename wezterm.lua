@@ -1,6 +1,8 @@
 local wezterm = require("wezterm")
 
-local config = wezterm.config_builder()
+-- Resize mode redraws by reloading this file on every step, so it skips the
+-- slow parts: the builder's validation and loading every built-in scheme.
+local config = wezterm.GLOBAL.resize and {} or wezterm.config_builder()
 
 -- Two environments this config runs in:
 --   * windows: WezTerm.exe on Windows, opening the Ubuntu WSL distro as its
@@ -10,7 +12,10 @@ local is_windows = wezterm.target_triple:find("windows") ~= nil
 
 -- rose-pine-moon as the base, with a lavender-tinted foreground and a warm
 -- cursor so text picks up the gradient's indigo/pine mood.
-local scheme = wezterm.color.get_builtin_schemes()["rose-pine-moon"]
+if not wezterm.GLOBAL.base_scheme then
+	wezterm.GLOBAL.base_scheme = wezterm.json_encode(wezterm.color.get_builtin_schemes()["rose-pine-moon"])
+end
+local scheme = wezterm.json_parse(wezterm.GLOBAL.base_scheme)
 scheme.foreground = "#cbb8ff"
 scheme.cursor_bg = "#f6c177"
 scheme.cursor_border = "#f6c177"
@@ -611,8 +616,6 @@ local RESIZE_BAND_PX = 6
 -- Fancy tab bar height at 96 dpi; it follows window_frame.font_size.
 local TAB_BAR_PX = 30
 local RESIZE_STEP = 3
--- Redrawing reloads the config (~70 ms), so wait for a held key to stop.
-local REDRAW_DELAY_SECONDS = 0.08
 
 -- Nothing in the API says which divider a pane resizes, so nudge by one cell
 -- and look. Returns the pane ids on each side of it, or nil if none moves.
@@ -721,21 +724,46 @@ local function enter_resize(window, pane)
 		table.insert(dividers, probe_divider(tab, pane, horizontal))
 	end
 	if #dividers > 0 then
-		wezterm.GLOBAL.resize = { window = window:window_id(), pane = pane:pane_id(), dividers = dividers, turn = 0 }
+		wezterm.GLOBAL.resize = { window = window:window_id(), pane = pane:pane_id(), dividers = dividers }
 		draw_bands(window, pane)
 	end
 end
 
-local function resize_by(window, pane, direction)
-	window:perform_action(act.AdjustPaneSize({ direction, RESIZE_STEP }), pane)
-	local turn = wezterm.GLOBAL.resize.turn + 1
-	wezterm.GLOBAL.resize.turn = turn
-	wezterm.time.call_after(REDRAW_DELAY_SECONDS, function()
-		local state = resize_state(window)
-		if state and state.turn == turn then
-			draw_bands(window, pane)
+-- Divider and band move in the same frame: the reload that repaints the band
+-- blocks the window until both are in place. Keys pressed meanwhile add up and
+-- are applied together in the next step, so a held key never lags behind.
+local owed = {}
+local stepping = false
+local function resize_step(window, pane)
+	local steps = owed
+	owed = {}
+	if not resize_state(window) or not next(steps) then
+		stepping = false
+		return
+	end
+	-- The pane may have closed meanwhile; never leave `stepping` stuck.
+	local ok, err = pcall(function()
+		for direction, cells in pairs(steps) do
+			window:perform_action(act.AdjustPaneSize({ direction, cells }), pane)
 		end
+		draw_bands(window, pane)
 	end)
+	if not ok then
+		stepping = false
+		wezterm.log_error("redimensionar: " .. tostring(err))
+		return
+	end
+	wezterm.time.call_after(0.001, function()
+		resize_step(window, pane)
+	end)
+end
+
+local function resize_by(window, pane, direction)
+	owed[direction] = (owed[direction] or 0) + RESIZE_STEP
+	if not stepping then
+		stepping = true
+		resize_step(window, pane)
+	end
 end
 
 local function resize_neighbour(window, pane, direction)
