@@ -67,13 +67,19 @@ config.cursor_blink_rate = 0
 config.default_cursor_style = "SteadyBar"
 config.scrollback_lines = 10000
 
+-- Grey out inactive panes. Only text can change: the background is one gradient
+-- for the whole window.
+config.inactive_pane_hsb = { hue = 1.0, saturation = 0.35, brightness = 0.35 }
+
 -- Dim unfocused windows so the focused one is obvious at a glance.
 local UNFOCUSED_FOREGROUND_TEXT_HSB = { hue = 1.0, saturation = 0.25, brightness = 0.45 }
 local UNFOCUSED_WINDOW_BACKGROUND_OPACITY = 0.88
+-- Both dimmings multiply, so inactive panes get a light one here to stay legible.
+local UNFOCUSED_INACTIVE_PANE_HSB = { hue = 1.0, saturation = 0.9, brightness = 0.8 }
 
 -- get_config_overrides() hands back a copy, so the current value is never the
 -- same table we last stored; compare the fields instead of the identity.
-local function same_text_hsb(actual, expected)
+local function same_hsb(actual, expected)
 	if actual == nil or expected == nil then
 		return actual == expected
 	end
@@ -84,19 +90,25 @@ end
 
 wezterm.on("window-focus-changed", function(window)
 	local overrides = window:get_config_overrides() or {}
-	local text_hsb, opacity
+	local text_hsb, pane_hsb, opacity
 	if not window:is_focused() then
 		text_hsb = UNFOCUSED_FOREGROUND_TEXT_HSB
+		pane_hsb = UNFOCUSED_INACTIVE_PANE_HSB
 		opacity = UNFOCUSED_WINDOW_BACKGROUND_OPACITY
 	end
 
-	-- Only write when one of the two values we own actually changes; a redundant
+	-- Only write when one of the values we own actually changes; a redundant
 	-- set_config_overrides() call would trigger another config reload.
-	if same_text_hsb(overrides.foreground_text_hsb, text_hsb) and overrides.window_background_opacity == opacity then
+	if
+		same_hsb(overrides.foreground_text_hsb, text_hsb)
+		and same_hsb(overrides.inactive_pane_hsb, pane_hsb)
+		and overrides.window_background_opacity == opacity
+	then
 		return
 	end
 
 	overrides.foreground_text_hsb = text_hsb
+	overrides.inactive_pane_hsb = pane_hsb
 	overrides.window_background_opacity = opacity
 	window:set_config_overrides(overrides)
 end)
