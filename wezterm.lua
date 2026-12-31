@@ -10,40 +10,21 @@ local config = wezterm.GLOBAL.resize and {} or wezterm.config_builder()
 --   * gnome: the home Ubuntu desktop, where mutter draws a rounded titlebar.
 local is_windows = wezterm.target_triple:find("windows") ~= nil
 
--- rose-pine-moon as the base, with a lavender-tinted foreground and a warm
--- cursor so text picks up the gradient's indigo/pine mood.
-if not wezterm.GLOBAL.base_scheme then
-	wezterm.GLOBAL.base_scheme = wezterm.json_encode(wezterm.color.get_builtin_schemes()["rose-pine-moon"])
-end
-local scheme = wezterm.json_parse(wezterm.GLOBAL.base_scheme)
-scheme.foreground = "#cbb8ff"
-scheme.cursor_bg = "#f6c177"
-scheme.cursor_border = "#f6c177"
-scheme.cursor_fg = "#232136"
-scheme.selection_bg = "#4a4570"
-scheme.selection_fg = "#ffffff"
-scheme.split = "#c4a7e7"
-scheme.tab_bar = {
-	background = "#231f3d",
-	active_tab = { bg_color = "#c4a7e7", fg_color = "#232136", intensity = "Bold" },
-	inactive_tab = { bg_color = "#2b2347", fg_color = "#908caa" },
-	inactive_tab_hover = { bg_color = "#393552", fg_color = "#cbb8ff", italic = true },
-	new_tab = { bg_color = "#231f3d", fg_color = "#908caa" },
-	new_tab_hover = { bg_color = "#393552", fg_color = "#cbb8ff" },
-}
-config.colors = scheme
+-- dofile, not require: require would look in ~/.config/wezterm first.
+local THEMES_FILE = wezterm.config_dir .. (is_windows and "\\" or "/") .. "themes.lua"
+wezterm.add_to_config_reload_watch_list(THEMES_FILE)
+local themes = dofile(THEMES_FILE)
+local theme_name = themes.current()
+local theme = themes.build(theme_name)
+config.colors = theme.colors
+config.command_palette_bg_color = theme.menu_bg
+config.command_palette_fg_color = theme.menu_fg
+config.char_select_bg_color = theme.menu_bg
+config.char_select_fg_color = theme.menu_fg
 config.font = wezterm.font("Hack Nerd Font")
 config.font_size = 13.0
 config.window_background_opacity = 0.95
--- Diagonal gradient in rose-pine-moon tones: indigo (top-left) to deep pine
--- (bottom-right). Oklab blending + noise avoid visible banding.
-config.window_background_gradient = {
-	colors = { "#0F0A1C", "#1E1135", "#3B2261" },
-	orientation = { Linear = { angle = -45.0 } },
-	interpolation = "Linear",
-	blend = "Oklab",
-	noise = 48,
-}
+config.window_background_gradient = theme.gradient
 config.hide_tab_bar_if_only_one_tab = true
 if is_windows then
 	-- Run as a Windows app but open the Ubuntu WSL distro as the shell, so the
@@ -65,8 +46,8 @@ config.window_padding = { left = 14, right = 14, top = 10, bottom = 10 }
 config.window_frame = {
 	font = wezterm.font("Hack Nerd Font", { weight = "Bold" }),
 	font_size = 11.0,
-	active_titlebar_bg = "#231f3d",
-	inactive_titlebar_bg = "#1c1a30",
+	active_titlebar_bg = theme.titlebar,
+	inactive_titlebar_bg = theme.titlebar_inactive,
 }
 config.cursor_blink_rate = 0
 config.default_cursor_style = "SteadyBar"
@@ -280,6 +261,70 @@ local rename_tab = act.PromptInputLine({
 		end
 	end),
 })
+
+local pick_theme = wezterm.action_callback(function(window, pane)
+	local chosen = themes.choice()
+	local choices = {}
+	for i, choice in ipairs(themes.CHOICES) do
+		choices[i] = { id = choice.id, label = (choice.id == chosen and "● " or "  ") .. choice.label }
+	end
+	window:perform_action(
+		act.InputSelector({
+			title = "Tema",
+			description = "Enter aplica, Esc cancela",
+			choices = choices,
+			action = wezterm.action_callback(function(w, _, id)
+				if not id then
+					return
+				end
+				local ok, err = themes.choose(id)
+				if not ok then
+					w:toast_notification("WezTerm", "Não foi possível salvar o tema: " .. err, nil, 4000)
+					return
+				end
+				wezterm.reload_configuration()
+			end),
+		}),
+		pane
+	)
+end)
+
+-- Periodic work. update-status stops firing in an idle window, hence the timer.
+-- It has to start from an event, and a full reload brings a new Lua state with
+-- its own timer.
+local TICK_SECONDS = 5
+local tick_tasks = {}
+local ticking = false
+local function tick(generation)
+	wezterm.time.call_after(TICK_SECONDS, function()
+		if wezterm.GLOBAL.tick_generation ~= generation then
+			return
+		end
+		for _, task in ipairs(tick_tasks) do
+			local ok, err = pcall(task)
+			if not ok then
+				wezterm.log_error("tarefa periódica: " .. tostring(err))
+			end
+		end
+		tick(generation)
+	end)
+end
+local function start_ticking()
+	if not ticking then
+		ticking = true
+		wezterm.GLOBAL.tick_generation = (wezterm.GLOBAL.tick_generation or 0) + 1
+		tick(wezterm.GLOBAL.tick_generation)
+	end
+end
+wezterm.on("window-config-reloaded", start_ticking)
+wezterm.on("update-status", start_ticking)
+
+-- Follow the clock, and choices made in another WezTerm process.
+table.insert(tick_tasks, function()
+	if themes.current() ~= theme_name and not wezterm.GLOBAL.resize then
+		wezterm.reload_configuration()
+	end
+end)
 
 -- Lua cannot move an existing pane into a split, only the CLI can. WezTerm
 -- detaches the pane before splitting and drops it if the split then fails, so
@@ -780,7 +825,7 @@ local place_below = place_pane("bottom")
 
 -- Resize mode paints a band behind the dividers the arrows move. WezTerm cannot
 -- colour a single split line, so the bands are extra background layers.
-local RESIZE_BAND_COLOR = "#f6c177"
+local RESIZE_BAND_COLOR = theme.highlight
 local RESIZE_BAND_PX = 6
 -- Fancy tab bar height at 96 dpi; it follows window_frame.font_size.
 local TAB_BAR_PX = 30
@@ -1126,6 +1171,7 @@ local CHEATSHEET = {
 	{ "Seletor Unicode / emoji       Ctrl+Shift+U", act.CharSelect },
 
 	{ "── JANELA E FONTE ──", NOP },
+	{ "Escolher tema                 Ctrl+Shift+F3", pick_theme },
 	{ "Aumentar fonte                Ctrl+=", act.IncreaseFontSize },
 	{ "Diminuir fonte                Ctrl+-", act.DecreaseFontSize },
 	{ "Resetar fonte                 Ctrl+0", act.ResetFontSize },
@@ -1193,6 +1239,7 @@ config.keys = {
 	{ key = "e", mods = "CTRL|SHIFT", action = wezterm.action_callback(enter_resize) },
 	{ key = "o", mods = "CTRL|SHIFT", action = wezterm.action_callback(open_selection) },
 	{ key = "F2", mods = "CTRL|SHIFT", action = rename_tab },
+	{ key = "F3", mods = "CTRL|SHIFT", action = pick_theme },
 	{ key = "LeftArrow", mods = "ALT|SHIFT", action = place_left },
 	{ key = "RightArrow", mods = "ALT|SHIFT", action = place_right },
 	{ key = "UpArrow", mods = "ALT|SHIFT", action = place_above },
@@ -1317,12 +1364,10 @@ if not is_windows then
 	end
 	resurrect.state_manager.on_pane_restore = restore_pane
 
-	-- Driven by update-status (which only fires while a window exists) instead
-	-- of a timer: timers started during config evaluation do not survive reloads.
-	config.status_update_interval = 5000
-	wezterm.on("update-status", function()
+	table.insert(tick_tasks, function()
 		local now = os.time()
-		if now - (wezterm.GLOBAL.last_layout_save or 0) < SAVE_INTERVAL_SECONDS then
+		-- With no windows left, saving would erase the layout.
+		if #wezterm.mux.all_windows() == 0 or now - (wezterm.GLOBAL.last_layout_save or 0) < SAVE_INTERVAL_SECONDS then
 			return
 		end
 		wezterm.GLOBAL.last_layout_save = now
